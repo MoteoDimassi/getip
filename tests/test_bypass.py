@@ -1,14 +1,16 @@
 import ipaddress
 import os
 import socket
+import socketserver
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 from getip import bypass
-from getip.bypass import (Route, add_routes, apply, covering, group_routes, load_routes, parse_ip_route,
-                          parse_netstat, probe, remove_routes, route_state, save_routes, switch, to_delete,
-                          toggle_plan, vpn_connections, withdraw)
+from getip.bypass import (Route, add_routes, apply, covering, group_routes, load_routes, name_blocked,
+                          parse_ip_route, parse_netstat, probe, remove_routes, route_state, save_routes, switch,
+                          tls_answers, to_delete, toggle_plan, vpn_connections, withdraw)
 from getip.connections import Connection
 from getip.tunnel import parse_default_route
 
@@ -168,6 +170,58 @@ class CheckHelpersTest(unittest.TestCase):
             port = srv.getsockname()[1]
             self.assertEqual(probe("127.0.0.1", port), (True, "127.0.0.1"))
         self.assertTrue(probe("127.0.0.1", port)[0])  # порт закрыт, но отказ — тоже ответ
+
+    def test_probe_through_interface(self):
+        lo = next(name for _, name in socket.if_nameindex() if name.startswith("lo"))
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen()
+            port = srv.getsockname()[1]
+            self.assertEqual(probe("127.0.0.1", port, iface=lo), (True, "127.0.0.1"))
+            self.assertEqual(probe("127.0.0.1", port, iface="nosuch0"), (None, None))  # проверить через него нельзя
+
+
+ALERT = bytes([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])  # TLS: сервер отказал (handshake_failure)
+
+
+class DpiHandler(socketserver.BaseRequestHandler):
+    """Сервер за провайдером, который режет HTTPS по имени: на приветствие с именем blocked.test
+    ответа нет, на остальные сервер отвечает отказом TLS — но это ответ."""
+
+    def handle(self):
+        if b"blocked.test" in self.request.recv(4096):
+            self.request.recv(4096)  # молчим, пока клиент не бросит
+        else:
+            self.request.sendall(ALERT)
+
+
+class NameBlockTest(unittest.TestCase):
+    def setUp(self):
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), DpiHandler)
+        self.server.daemon_threads, self.server.block_on_close = True, False
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_refusal_is_an_answer(self):
+        self.assertTrue(tls_answers("127.0.0.1", self.port, None, timeout=2))
+        self.assertTrue(tls_answers("127.0.0.1", self.port, "fine.test", timeout=2))
+
+    def test_silence_is_not(self):
+        self.assertFalse(tls_answers("127.0.0.1", self.port, "blocked.test", timeout=0.5))
+
+    def test_name_blocked(self):
+        self.assertTrue(name_blocked("127.0.0.1", self.port, "blocked.test", timeout=0.5))
+        self.assertFalse(name_blocked("127.0.0.1", self.port, "fine.test", timeout=0.5))  # с именем тоже отвечает
+
+    def test_dead_server_is_not_blocked_by_name(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]  # порт никто не слушает
+        self.assertFalse(name_blocked("127.0.0.1", port, "blocked.test", timeout=0.5))
 
 
 class TogglePlanTest(unittest.TestCase):

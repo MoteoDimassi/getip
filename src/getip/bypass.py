@@ -19,8 +19,10 @@ import ssl
 import subprocess
 import sys
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 
 from .config import CONFIG_PATH
+from .lookup import IP_BOUND_IF
 from .tunnel import is_ip
 
 BYPASS_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "bypass.json")
@@ -238,14 +240,35 @@ def router_address(gw):
         return None
 
 
-def probe(ip, port=443, name=None, timeout=5):
+def bind_interface(s, iface):
+    """Пускает соединение только через интерфейс iface (utun4 — через VPN), что бы ни говорила
+    таблица маршрутов. OSError — так нельзя: интерфейса нет или (Linux) не хватает прав."""
+    if sys.platform == "darwin":
+        s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(iface))
+    else:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode())
+
+
+def _tls_context():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE  # важен ответ, а не сертификат
+    return ctx
+
+
+def probe(ip, port=443, name=None, timeout=5, iface=None):
     """Пробное подключение к ip:port. Возвращает (ответил ли, адрес компьютера, с которого
     ушло соединение, или None). Отказ в подключении — тоже ответ: сервер доступен, порт закрыт.
     С именем сайта проверяем ещё и HTTPS: провайдеры часто пускают подключение, но обрывают
-    шифрование, увидев в нём имя сайта."""
+    шифрование, увидев в нём имя сайта. С iface подключаемся через этот интерфейс (VPN), а не
+    по таблице маршрутов; если так нельзя — (None, None)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
+        if iface:
+            try:
+                bind_interface(s, iface)
+            except OSError:
+                return None, None
         try:
             s.connect((ip, int(port)))
             ok = True
@@ -258,15 +281,36 @@ def probe(ip, port=443, name=None, timeout=5):
         except OSError:
             local = None
         if ok and name and str(port) == "443":
-            ctx = ssl.create_default_context()
-            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE  # важен ответ, а не сертификат
             try:
-                ctx.wrap_socket(s, server_hostname=name).close()
+                _tls_context().wrap_socket(s, server_hostname=name).close()
             except OSError:
                 ok = False
         return ok, local if local and local != "0.0.0.0" else None
     finally:
         s.close()
+
+
+def tls_answers(ip, port, name, timeout=5):
+    """Отвечает ли сервер на начало HTTPS с именем name (None — без имени). Ответ — и готовое
+    шифрование, и отказ сервера; молчание, обрыв и закрытое молча соединение — нет."""
+    try:
+        with socket.create_connection((ip, int(port)), timeout=timeout) as s:
+            _tls_context().wrap_socket(s, server_hostname=name).close()
+    except ssl.SSLEOFError:
+        return False
+    except ssl.SSLError:
+        return True  # сервер отказал, но ответил
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def name_blocked(ip, port, name, timeout=5):
+    """True — провайдер режет сайт по имени: на HTTPS с именем сайта сервер молчит, а без имени
+    отвечает. Обе попытки идут одновременно."""
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        named, bare = ex.map(lambda n: tls_answers(ip, port, n, timeout), (name, None))
+    return not named and bare
 
 
 def vpn_connections(apps, nets, router_addr):

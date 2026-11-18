@@ -9,9 +9,9 @@ import socket
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
-from .bypass import (KINDS, add_routes, apply, covering, group_routes, load_routes, probe, remove_routes,
-                     route_key, route_state, router_address, save_routes, switch, system_table, to_add,
-                     to_delete, toggle_plan, vpn_connections, withdraw)
+from .bypass import (KINDS, add_routes, apply, covering, group_routes, load_routes, name_blocked, probe,
+                     remove_routes, route_key, route_state, router_address, save_routes, switch, system_table,
+                     to_add, to_delete, toggle_plan, vpn_connections, withdraw)
 from .bypass_service import needs_update, publish, running, service_nets
 from .connections import connections_of, lsof_connections
 from .lookup import IP_HOST, geo, public_ip, resolve_system
@@ -19,7 +19,7 @@ from .scans import SUBDOMAINS, ask_site, collect, pick_app
 from .style import bold, cyan, dim, green, red, yellow
 from .term import CLEAR, TTY, cursor, header, header_text, out, read_key, term_size
 from .texts import BYPASS, BYPASS_ENTRY, MODES, TIPS_COLUMNS, render_tips
-from .tunnel import RouterPaths, physical_route
+from .tunnel import RouterPaths, physical_route, vpn_interface
 from .widgets import Live, confirm, get_sudo, menu, pause
 
 SUDO_REASON = "Чтобы менять маршруты, нужен пароль администратора."
@@ -32,6 +32,10 @@ ROUTER_PATHS = {"direct": "напрямую провайдеру", "tunnel": "в
 
 # адрес для проверки: label — откуда он (имя сайта или программа и порт), name — имя для проверки HTTPS
 Target = namedtuple("Target", "ip label port name")
+# итог проверки адреса: entry — запись списка, status — ok / dead / missing / off / lost / forced,
+# path — куда его шлёт роутер; для dead: blocked — провайдер режет сайт по имени,
+# vpn — отвечает ли адрес через VPN (None — проверить не вышло)
+Checked = namedtuple("Checked", "target entry status path blocked vpn", defaults=(None, False, None))
 
 
 def gateway_line(gw):
@@ -331,7 +335,8 @@ def check_targets(routes, source, kind):
     return sorted(targets.values(), key=lambda t: ipaddress.ip_address(t.ip)), apps
 
 
-def check_row(t, entry, status, verdict):
+def check_row(c):
+    t, entry = c.target, c.entry
     label = dim(t.label[:22].ljust(22))
     text = {
         "missing": f"{yellow('!')} {t.ip:<16} {label} {yellow('нет в списке — идёт через VPN')}",
@@ -340,14 +345,27 @@ def check_row(t, entry, status, verdict):
         "forced": f"{red('✖')} {t.ip:<16} {label} {red('маршрут есть, но идёт через VPN')}",
         "dead": f"{red('✖')} {t.ip:<16} {label} {red('мимо VPN не отвечает')} {dim('· ' + str(entry.net if entry else ''))}",
         "ok": f"{green('✔')} {t.ip:<16} {label} {green('мимо VPN, отвечает')}"
-              f" {dim('· роутер: ' + ROUTER_PATHS.get(verdict, 'путь не определить'))}",
-    }[status]
-    return "  " + text
+              f" {dim('· роутер: ' + ROUTER_PATHS.get(c.path, 'путь не определить'))}",
+    }[c.status]
+    why = [dim("провайдер обрывает HTTPS по имени сайта")] if c.blocked else []
+    if c.vpn is not None:
+        why.append(green("через VPN отвечает") if c.vpn else red("через VPN тоже не отвечает"))
+    return "  " + text + (f"\n  {' ' * 19}{dim('└')} " + dim(" · ").join(why) if why else "")
+
+
+def dead_split(results):
+    """Записи, адреса которых мимо VPN не ответили: (выключить поможет — через VPN адрес отвечает
+    или проверить не вышло, не поможет — не отвечает ни мимо VPN, ни через VPN)."""
+    dead = [c for c in results if c.status == "dead"]
+    helps = {c.entry for c in dead if c.vpn is not False}
+    by_net = lambda e: e.net
+    return sorted(helps, key=by_net), sorted({c.entry for c in dead} - helps, key=by_net)
 
 
 def run_check(source, kind):
     """Проверяет, как сейчас ходят адреса сайта или программы, и печатает итог. Возвращает записи,
-    подсети которых мимо VPN не ответили, — их можно выключить, чтобы эти адреса шли через VPN."""
+    подсети которых мимо VPN не ответили, а через VPN отвечают (или это не проверить), — их можно
+    выключить, чтобы эти адреса шли через VPN."""
     routes, gw = load_routes(), physical_route()
     out(f"  {bold('Проверка')} · {cyan(source)} {dim(KINDS[kind])}\n\n")
     if not gw:
@@ -356,7 +374,7 @@ def run_check(source, kind):
     live = Live()
     live.start("собираю адреса…")
     targets, apps = check_targets(routes, source, kind)
-    me, table = router_address(gw[0]), system_table()
+    me, table, vpn = router_address(gw[0]), system_table(), vpn_interface()
     live.set(f"ищу шлюз провайдера и проверяю адреса: {len(targets)}…")
     paths = RouterPaths()
     try:
@@ -365,16 +383,23 @@ def run_check(source, kind):
         paths = None
 
     def inspect(t):
-        """(адрес, запись списка, состояние, куда его шлёт роутер)."""
+        """Checked: состояние адреса и куда его шлёт роутер; для неответившего — почему
+        и ответит ли он через VPN."""
         entry = covering(routes, t.ip)
         if entry is None or entry.off:
-            return t, entry, "missing" if entry is None else "off", None
+            return Checked(t, entry, "missing" if entry is None else "off")
         if route_state(entry.net, table, gw[0]) != "on":
-            return t, entry, "lost", None
+            return Checked(t, entry, "lost")
         ok, local = probe(t.ip, t.port, t.name)
         if local and local != me:
-            return t, entry, "forced", None  # маршрут есть, а соединение всё равно ушло в VPN
-        return t, entry, "ok" if ok else "dead", paths.classify(t.ip)[0] if paths and ok else None
+            return Checked(t, entry, "forced")  # маршрут есть, а соединение всё равно ушло в VPN
+        if ok:
+            return Checked(t, entry, "ok", paths.classify(t.ip)[0] if paths else None)
+        with ThreadPoolExecutor(max_workers=2) as ex:  # обе проверки сразу: каждая может ждать до 5 сек
+            blocked = ex.submit(name_blocked, t.ip, t.port, t.name) if t.name and str(t.port) == "443" else None
+            through = ex.submit(probe, t.ip, t.port, t.name, iface=vpn) if vpn else None
+            return Checked(t, entry, "dead", None, bool(blocked and blocked.result()),
+                           through.result()[0] if through else None)
 
     def exits():
         """[(адрес, где он по базе)] — мимо VPN и через VPN, и куда роутер шлёт сам сервер адресов."""
@@ -395,8 +420,8 @@ def run_check(source, kind):
         out("  " + dim("Не с чем проверить: " + ("сайт не нашёлся в DNS." if kind == "site" else
                                                   "программа сейчас ничего не открывает — запустите её "
                                                   "и сделайте в ней что-нибудь.")) + "\n")
-    for row in results:
-        out(check_row(*row) + "\n")
+    for c in results:
+        out(check_row(c) + "\n")
 
     nets = [r.net for r in routes if (r.source, r.kind) == (source, kind) and not r.off]
     stale = vpn_connections(apps, nets, me)
@@ -408,14 +433,14 @@ def run_check(source, kind):
         how = {"direct": "напрямую провайдеру", "tunnel": "через туннель роутера"}.get(where, "через роутер")
         out(f"\n  {dim('Мимо VPN (' + how + ') сайты видят адрес')} {bold(bypassed[0])}"
             + (dim(f" · {bypassed[1]}") if bypassed[1] else "") + "\n")
-    if where == "direct" and any(r[3] == "tunnel" for r in results):
+    if where == "direct" and any(c.path == "tunnel" for c in results):
         out("  " + dim("Адреса, которые роутер шлёт в свой туннель, сайты видят с адреса этого туннеля.") + "\n")
     if through_vpn[0]:
         out(f"  {dim('Через VPN — адрес')} {through_vpn[0]}" + (dim(f" · {through_vpn[1]}") if through_vpn[1] else "") + "\n")
 
-    status = lambda s: [r for r in results if r[2] == s]
+    status = lambda s: [c for c in results if c.status == s]
     good, forced, missing, lost = status("ok"), status("forced"), status("missing"), status("lost")
-    dead = sorted({r[1] for r in status("dead")}, key=lambda e: e.net)
+    dead, nowhere = dead_split(results)
     out("\n")
     if lost:
         out(f"  {yellow('!')} Части маршрутов нет в системе — так бывает после перезагрузки или смены сети.\n"
@@ -427,9 +452,16 @@ def run_check(source, kind):
         out(f"  {red('✖')} Мимо VPN не ответили подсети: {', '.join(str(e.net) for e in dead)}.\n"
             f"    {dim('Напрямую их не пропускает провайдер (или пропускает через раз). Выключите их — эти адреса')}\n"
             f"    {dim('пойдут через VPN, а остальные останутся мимо.')}\n")
+    if nowhere:
+        out(f"  {red('✖')} Не отвечают ни мимо VPN, ни через VPN: {', '.join(str(e.net) for e in nowhere)}."
+            f" {dim('Выключать их бесполезно.')}\n")
+        if any(c.blocked and c.entry in nowhere for c in results):
+            out(f"    {dim('Мимо VPN провайдер обрывает HTTPS, увидев имя сайта: он заблокирован у провайдера.')}\n")
+        out(f"    {dim('Через VPN сайт не пускает адрес VPN-сервера (или его закрыл сам VPN). Попробуйте другой')}\n"
+            f"    {dim('сервер VPN или другую сеть, например мобильный интернет: провайдеры блокируют по-разному.')}\n")
     if missing:
         out(f"  {yellow('!')} Адреса не из списка идут через VPN. {dim('Добавьте сайт ещё раз — getip допишет их подсети.')}\n")
-    if good and not (forced or dead or missing or lost or stale):
+    if good and not (forced or dead or nowhere or missing or lost or stale):
         out(f"  {green('✔')} Мимо VPN всё работает.\n")
     if good:
         out("  " + dim("Сайт видит вас по адресу, с которого пришёл запрос. Если он всё ещё показывает VPN, перезапустите") + "\n"

@@ -49,6 +49,25 @@ def parse_default_interface(netstat_text):
     return route[1] if route else None
 
 
+def parse_vpn_interface(text):
+    """VPN-интерфейс, который забирает себе остальной трафик, из `netstat -rn -f inet` (macOS) или
+    `ip -4 route show` (Linux): маршрут по умолчанию или две его половины (0/1 и 128.0/1). None — VPN нет."""
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("default", "0/1", "128.0/1", "0.0.0.0/1", "128.0.0.0/1"):
+            continue
+        iface = parts[parts.index("dev") + 1] if "dev" in parts[:-1] else parts[3] if len(parts) >= 4 else ""
+        if iface.startswith(VPN_PREFIXES):
+            return iface
+    return None
+
+
+def vpn_interface():
+    """Интерфейс VPN на этом компьютере или None, если VPN выключен."""
+    cmd = ["netstat", "-rn", "-f", "inet"] if sys.platform == "darwin" else ["ip", "-4", "route", "show"]
+    return parse_vpn_interface(_run(cmd))
+
+
 def parse_second_hop(traceroute_text):
     """Адрес второго узла из вывода traceroute или None, если он не ответил."""
     m = HOP_RE.search(traceroute_text)
